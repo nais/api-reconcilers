@@ -27,17 +27,6 @@ type Config struct {
 		GroupNamePrefix string `env:"AZURE_GROUP_NAME_PREFIX,default=nais-team-"`
 	}
 
-	DependencyTrack struct {
-		// Endpoint URL to the DependencyTrack API.
-		Endpoint string `env:"DEPENDENCYTRACK_ENDPOINT"`
-
-		// Username The username to use when authenticating with DependencyTrack.
-		Username string `env:"DEPENDENCYTRACK_USERNAME,default=nais-api-reconcilers"`
-
-		// Password The password to use when authenticating with DependencyTrack.
-		Password string `env:"DEPENDENCYTRACK_PASSWORD"`
-	}
-
 	GCP struct {
 		// BillingAccount The ID of the billing account that each team project will be assigned to.
 		//

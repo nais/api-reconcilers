@@ -50,11 +50,6 @@ grafana:
   username: admin
   slackWebhookURL: # mapped in fasit
 
-dependencyTrack:
-  endpoint: http://dependencytrack-backend:8080
-  username: teams
-  password: # mapped in fasit
-
 naisAPI:
   insecure: "true"
   target: nais-api:3001

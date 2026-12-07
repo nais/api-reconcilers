@@ -20,7 +20,6 @@ import (
 	"github.com/nais/api-reconcilers/internal/logger"
 	"github.com/nais/api-reconcilers/internal/reconcilers"
 	azure_group_reconciler "github.com/nais/api-reconcilers/internal/reconcilers/azure/group"
-	dependencytrack_reconciler "github.com/nais/api-reconcilers/internal/reconcilers/dependencytrack"
 	github_team_reconciler "github.com/nais/api-reconcilers/internal/reconcilers/github/team"
 	google_audit_reconciler "github.com/nais/api-reconcilers/internal/reconcilers/google/audit"
 	google_cdn_reconciler "github.com/nais/api-reconcilers/internal/reconcilers/google/cdn"
@@ -176,12 +175,6 @@ func run(ctx context.Context, cfg *config.Config, log logrus.FieldLogger) error 
 	)
 	log.WithField("duration", time.Since(start).String()).Debug("Created Grafana reconciler")
 
-	dependencyTrackReconciler, err := dependencytrack_reconciler.New(cfg.DependencyTrack.Endpoint, cfg.DependencyTrack.Username, cfg.DependencyTrack.Password)
-	if err != nil {
-		log.WithField("reconciler", "dependencytrack").WithError(err).Errorf("error when creating reconciler")
-	}
-	log.WithField("duration", time.Since(start).String()).Debug("Created DependencyTrack reconciler")
-
 	cdnReconciler, err := google_cdn_reconciler.New(ctx, cfg.GCP.ServiceAccountEmail, cfg.GoogleManagementProjectID, cfg.TenantName, cfg.GCP.WorkloadIdentityPoolName)
 	if err != nil {
 		log.WithField("reconciler", "cdn").WithError(err).Errorf("error when creating reconciler")
@@ -210,10 +203,6 @@ func run(ctx context.Context, cfg *config.Config, log logrus.FieldLogger) error 
 		reconcilerManager.AddReconciler(auditLogReconciler)
 	}
 	reconcilerManager.AddReconciler(grafanaReconciler)
-
-	if dependencyTrackReconciler != nil {
-		reconcilerManager.AddReconciler(dependencyTrackReconciler)
-	}
 	log.WithField("duration", time.Since(start).String()).Debug("Added reconcilers to manager")
 
 	if err := reconcilerManager.RegisterReconcilersWithAPI(ctx); err != nil {
