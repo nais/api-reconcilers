@@ -35,14 +35,6 @@ spec:
       podSelector:
         matchLabels:
           app: nais-api
-  - to:
-    - namespaceSelector:
-        matchLabels:
-          kubernetes.io/metadata.name: nais-system
-      podSelector:
-        matchLabels:
-          app.kubernetes.io/instance: dependencytrack-backend
-          app.kubernetes.io/name: dependencytrack
   podSelector:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name }}

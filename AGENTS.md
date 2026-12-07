@@ -6,7 +6,7 @@ Guidelines for AI agents working on this project.
 
 - **Go project** that creates and maintains team resources and permissions in external services.
 - Entry point in `cmd/api-reconcilers/`; startup, configuration, HTTP endpoints, and metrics in `internal/cmd/reconciler/`.
-- Reconcilers in `internal/reconcilers/`, organized by service: Azure, Dependency-Track, GitHub, Google, Grafana, and Kubernetes namespaces.
+- Reconcilers in `internal/reconcilers/`, organized by service: Azure, GitHub, Google, Grafana, and Kubernetes namespaces.
 - Shared reconciler interface, manager, and work queue in `internal/reconcilers/`.
 - Service clients and helpers in `internal/azureclient/`, `internal/gcp/`, and `internal/kubernetes/`.
 - Tests alongside Go source; shared HTTP test helpers in `internal/test/` and fixtures in `testdata/`.
