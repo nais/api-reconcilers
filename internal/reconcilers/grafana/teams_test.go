@@ -7,7 +7,6 @@ import (
 
 	grafanateams "github.com/grafana/grafana-openapi-client-go/client/teams"
 	"github.com/grafana/grafana-openapi-client-go/models"
-	"github.com/nais/api/pkg/apiclient/protoapi"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/mock"
 )
@@ -27,7 +26,7 @@ func TestTeamWithoutID(t *testing.T) {
 			} else {
 				r.folders = NewMockFoldersClientService(t)
 				r.provisioning = NewMockProvisioningClientService(t)
-				err = r.Delete(context.Background(), nil, &protoapi.Team{Slug: name}, logrus.New())
+				err = r.deleteTeam(context.Background(), name, logrus.New())
 			}
 			if err == nil || !strings.Contains(err.Error(), "has no ID") {
 				t.Fatalf("expected missing team ID error, got %v", err)

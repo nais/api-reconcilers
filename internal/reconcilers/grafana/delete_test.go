@@ -216,7 +216,7 @@ func TestDeleteGrafanaTeamResources(t *testing.T) {
 				t.Fatal(err)
 			}
 			log, hook := test.NewNullLogger()
-			if err := reconciler.Delete(context.Background(), nil, &protoapi.Team{Slug: "idm"}, log); err != nil {
+			if err := reconciler.deleteTeam(context.Background(), "idm", log); err != nil {
 				t.Fatal(err)
 			}
 			state.mu.Lock()
@@ -252,7 +252,7 @@ func TestDeleteGrafanaTeamResources(t *testing.T) {
 			if warnings < 2 {
 				t.Fatal("shared contact points must be reported")
 			}
-			if err := reconciler.Delete(context.Background(), nil, &protoapi.Team{Slug: "idm"}, log); err != nil {
+			if err := reconciler.deleteTeam(context.Background(), "idm", log); err != nil {
 				t.Fatalf("repeated deletion failed: %v", err)
 			}
 			state.mu.Lock()
@@ -281,7 +281,7 @@ func TestDeleteGrafanaTeamRetry(t *testing.T) {
 			state.failure = operation
 			state.mu.Unlock()
 			log, _ := test.NewNullLogger()
-			if err := reconciler.Delete(context.Background(), nil, &protoapi.Team{Slug: "idm"}, log); err == nil {
+			if err := reconciler.deleteTeam(context.Background(), "idm", log); err == nil {
 				t.Fatal("failed cleanup must return an error")
 			}
 			state.mu.Lock()
@@ -289,7 +289,7 @@ func TestDeleteGrafanaTeamRetry(t *testing.T) {
 				t.Error("team must be retained until cleanup succeeds")
 			}
 			state.mu.Unlock()
-			if err := reconciler.Delete(context.Background(), nil, &protoapi.Team{Slug: "idm"}, log); err != nil {
+			if err := reconciler.deleteTeam(context.Background(), "idm", log); err != nil {
 				t.Fatalf("cleanup retry failed: %v", err)
 			}
 			state.mu.Lock()
@@ -313,7 +313,7 @@ func TestDeleteLastPolicyAndMultipleContactPointIntegrations(t *testing.T) {
 	state.mu.Unlock()
 	log, _ := test.NewNullLogger()
 	for range 2 {
-		if err := reconciler.Delete(context.Background(), nil, &protoapi.Team{Slug: "idm"}, log); err != nil {
+		if err := reconciler.deleteTeam(context.Background(), "idm", log); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -332,7 +332,7 @@ func TestDeleteGrafanaTeamDetectsExternalChanges(t *testing.T) {
 			state.changeAtRead = read
 			state.mu.Unlock()
 			log, _ := test.NewNullLogger()
-			err := reconciler.Delete(context.Background(), nil, &protoapi.Team{Slug: "idm"}, log)
+			err := reconciler.deleteTeam(context.Background(), "idm", log)
 			if err == nil || !strings.Contains(err.Error(), "changed") {
 				t.Fatalf("expected a concurrent modification error, got %v", err)
 			}
@@ -461,7 +461,7 @@ func TestDeleteGrafanaTeamRejectsModifiedPolicies(t *testing.T) {
 					t.Fatal(err)
 				}
 				log, _ := test.NewNullLogger()
-				err = reconciler.Delete(context.Background(), nil, &protoapi.Team{Slug: "idm"}, log)
+				err = reconciler.deleteTeam(context.Background(), "idm", log)
 				if err == nil || !strings.Contains(err.Error(), "manual cleanup required") {
 					t.Fatalf("expected a manual cleanup error, got %v", err)
 				}
@@ -550,7 +550,7 @@ func TestDeleteGrafanaTeamRejectsUnmanagedPolicyLayouts(t *testing.T) {
 			state, reconciler := newDeletionGrafana(t)
 			change.modify(state.tree)
 			log, _ := test.NewNullLogger()
-			if err := reconciler.Delete(context.Background(), nil, &protoapi.Team{Slug: "idm"}, log); err == nil {
+			if err := reconciler.deleteTeam(context.Background(), "idm", log); err == nil {
 				t.Fatal("unmanaged policy must block cleanup")
 			}
 			state.mu.Lock()
@@ -626,7 +626,7 @@ func TestDeleteGrafanaTeamPreflightFailure(t *testing.T) {
 				slug = ""
 			}
 			log, _ := test.NewNullLogger()
-			if err := reconciler.Delete(ctx, nil, &protoapi.Team{Slug: slug}, log); err == nil {
+			if err := reconciler.deleteTeam(ctx, slug, log); err == nil {
 				t.Fatal("unsafe cleanup must fail")
 			}
 			state.mu.Lock()

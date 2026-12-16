@@ -3,7 +3,6 @@ package grafana_reconciler
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -62,7 +61,6 @@ func TestContactPointUID(t *testing.T) {
 
 func TestCreateContactPointUID(t *testing.T) {
 	ctx := context.Background()
-	log, _ := test.NewNullLogger()
 	for _, name := range []string{
 		"team-nais-prod-gcp",
 		strings.Repeat("a", 40),
@@ -71,9 +69,6 @@ func TestCreateContactPointUID(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			provisioning := NewMockProvisioningClientService(t)
-			provisioning.EXPECT().GetContactpoints(mock.MatchedBy(func(params *grafanaprovisioning.GetContactpointsParams) bool {
-				return params.Context == ctx && params.Name != nil && *params.Name == name
-			})).Return(&grafanaprovisioning.GetContactpointsOK{}, nil).Once()
 			provisioning.EXPECT().PostContactpoints(mock.MatchedBy(func(params *grafanaprovisioning.PostContactpointsParams) bool {
 				return params.Context == ctx && params.Body.UID == contactPointUID(name) &&
 					len(params.Body.UID) <= 40 && params.Body.Name == name &&
@@ -81,7 +76,7 @@ func TestCreateContactPointUID(t *testing.T) {
 					params.Body.Settings.(map[string]any)["recipient"] == "#alerts"
 			})).Return(&grafanaprovisioning.PostContactpointsAccepted{}, nil).Once()
 			reconciler := New(nil, nil, nil, nil, nil, nil, nil, provisioning, config.FeatureFlags{}, "webhook").(*grafanaReconciler)
-			if err := reconciler.createOrUpdateContactPoint(ctx, name, "#alerts", log); err != nil {
+			if err := reconciler.applyContactPoint(ctx, name, "#alerts", nil); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -90,7 +85,6 @@ func TestCreateContactPointUID(t *testing.T) {
 
 func TestUpdateContactPointUID(t *testing.T) {
 	ctx := context.Background()
-	log, _ := test.NewNullLogger()
 	cpType := contactPointType
 	longName := "team-eessi-nasjonalefellestjenester-dev-fss"
 	for _, tt := range []struct {
@@ -109,30 +103,25 @@ func TestUpdateContactPointUID(t *testing.T) {
 	} {
 		t.Run(tt.uid, func(t *testing.T) {
 			provisioning := NewMockProvisioningClientService(t)
-			provisioning.EXPECT().GetContactpoints(mock.Anything).Return(&grafanaprovisioning.GetContactpointsOK{Payload: tt.points}, nil).Once()
 			provisioning.EXPECT().PutContactpoint(mock.MatchedBy(func(params *grafanaprovisioning.PutContactpointParams) bool {
 				return params.Context == ctx && params.UID == tt.uid && params.Body.UID == tt.uid &&
 					params.Body.Name == tt.name && params.Body.Settings.(map[string]any)["recipient"] == "#updated"
 			})).Return(&grafanaprovisioning.PutContactpointAccepted{}, nil).Once()
 			reconciler := New(nil, nil, nil, nil, nil, nil, nil, provisioning, config.FeatureFlags{}, "webhook").(*grafanaReconciler)
-			if err := reconciler.createOrUpdateContactPoint(ctx, tt.name, "#updated", log); err != nil {
+			if err := reconciler.applyContactPoint(ctx, tt.name, "#updated", tt.points); err != nil {
 				t.Fatal(err)
 			}
 		})
 	}
 }
 
-func TestContactPointLookupFailures(t *testing.T) {
+func TestInvalidStoredContactPoint(t *testing.T) {
 	cpType, otherType := contactPointType, "email"
 	name := "team-nais-prod-gcp"
 	for _, tt := range []struct {
 		name   string
 		points []*models.EmbeddedContactPoint
-		err    error
-		nilRes bool
 	}{
-		{name: "lookup denied", err: errors.New("forbidden")},
-		{name: "empty response", nilRes: true},
 		{name: "null integration", points: []*models.EmbeddedContactPoint{nil}},
 		{name: "missing UID", points: []*models.EmbeddedContactPoint{{Name: name, Type: &cpType}}},
 		{name: "oversized UID", points: []*models.EmbeddedContactPoint{{Name: name, UID: strings.Repeat("a", 41), Type: &cpType}}},
@@ -148,15 +137,9 @@ func TestContactPointLookupFailures(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			provisioning := NewMockProvisioningClientService(t)
-			var resp *grafanaprovisioning.GetContactpointsOK
-			if !tt.nilRes {
-				resp = &grafanaprovisioning.GetContactpointsOK{Payload: tt.points}
-			}
-			provisioning.EXPECT().GetContactpoints(mock.Anything).Return(resp, tt.err).Once()
 			reconciler := New(nil, nil, nil, nil, nil, nil, nil, provisioning, config.FeatureFlags{}, "webhook").(*grafanaReconciler)
-			log, _ := test.NewNullLogger()
-			if err := reconciler.createOrUpdateContactPoint(context.Background(), name, "#alerts", log); err == nil {
-				t.Fatal("expected lookup failure without creating or updating any contact point")
+			if err := reconciler.applyContactPoint(context.Background(), name, "#alerts", tt.points); err == nil {
+				t.Fatal("expected an error without creating or updating any contact point")
 			}
 		})
 	}
@@ -169,9 +152,6 @@ func TestLongContactPointHTTP(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/provisioning/contact-points" {
-			if r.URL.Query().Get("name") != name {
-				t.Error("contact point lookup must use the full name")
-			}
 			points := []*models.EmbeddedContactPoint{}
 			if stored != nil {
 				points = append(points, stored)
@@ -219,7 +199,11 @@ func TestLongContactPointHTTP(t *testing.T) {
 	reconciler := New(nil, nil, nil, nil, nil, nil, nil, client.Provisioning, config.FeatureFlags{}, "webhook").(*grafanaReconciler)
 	log, _ := test.NewNullLogger()
 	for _, channel := range []string{"#original", "#updated"} {
-		if err := reconciler.createOrUpdateContactPoint(context.Background(), name, channel, log); err != nil {
+		points, err := client.Provisioning.GetContactpoints(grafanaprovisioning.NewGetContactpointsParamsWithContext(t.Context()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reconciler.applyContactPoint(t.Context(), name, channel, points.Payload); err != nil {
 			t.Fatal(err)
 		}
 	}

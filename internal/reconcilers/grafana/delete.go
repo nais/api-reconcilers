@@ -24,10 +24,21 @@ func grafanaResourceNotFound(err error) bool {
 }
 
 func (r *grafanaReconciler) Delete(ctx context.Context, _ *apiclient.APIClient, team *protoapi.Team, log logrus.FieldLogger) error {
-	r.alertingMu.Lock()
-	defer r.alertingMu.Unlock()
+	deletion := alertingDelete{ctx: ctx, slug: team.GetSlug(), log: log, done: make(chan error, 1)}
+	select {
+	case r.alertingDeletes <- deletion:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-deletion.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
-	slug := team.GetSlug()
+func (r *grafanaReconciler) deleteTeam(ctx context.Context, slug string, log logrus.FieldLogger) error {
 	if slug == "" {
 		return fmt.Errorf("cannot delete Grafana resources without a team slug")
 	}
@@ -102,7 +113,6 @@ func (r *grafanaReconciler) Delete(ctx context.Context, _ *apiclient.APIClient, 
 			return fmt.Errorf("removing notification policies for team %s: %w", slug, err)
 		}
 	}
-	references := make(map[string]bool)
 	current, err := r.provisioning.GetPolicyTree()
 	if err != nil {
 		return fmt.Errorf("checking remaining contact point references: %w", err)
@@ -113,7 +123,30 @@ func (r *grafanaReconciler) Delete(ctx context.Context, _ *apiclient.APIClient, 
 	if !reflect.DeepEqual(current.Payload, planned) {
 		return fmt.Errorf("notification policy tree changed after removing team %s routes; refusing to delete contact points", slug)
 	}
-	if err := notificationRouteReceivers(current.Payload, references); err != nil {
+	if err := r.deleteUnusedContactPoints(ctx, current.Payload, owned, log); err != nil {
+		return err
+	}
+	for _, existing := range teams {
+		if *existing.Name != slug {
+			continue
+		}
+		if existing.ID == nil {
+			return fmt.Errorf("team %s has no ID", slug)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := r.teams.DeleteTeamByID(strconv.FormatInt(*existing.ID, 10))
+		if err != nil && !grafanaResourceNotFound(err) {
+			return fmt.Errorf("deleting Grafana team %s: %w", slug, err)
+		}
+	}
+	return nil
+}
+
+func (r *grafanaReconciler) deleteUnusedContactPoints(ctx context.Context, tree *models.Route, points []*models.EmbeddedContactPoint, log logrus.FieldLogger) error {
+	references := make(map[string]bool)
+	if err := notificationRouteReceivers(tree, references); err != nil {
 		return err
 	}
 	rules, err := r.provisioning.GetAlertRules()
@@ -134,9 +167,9 @@ func (r *grafanaReconciler) Delete(ctx context.Context, _ *apiclient.APIClient, 
 			references[*rule.NotificationSettings.Receiver] = true
 		}
 	}
-	for _, point := range owned {
+	for _, point := range points {
 		if references[point.Name] {
-			log.Warnf("Keeping shared contact point %q while deleting team %s; still referenced outside the deleted team policies and folder", point.Name, slug)
+			log.Warnf("Keeping contact point %q because a notification policy or alert rule still uses it", point.Name)
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -145,21 +178,6 @@ func (r *grafanaReconciler) Delete(ctx context.Context, _ *apiclient.APIClient, 
 		_, err := r.provisioning.DeleteContactpointsWithParams(&grafanaprovisioning.DeleteContactpointsParams{UID: point.UID, Context: ctx})
 		if err != nil && !grafanaResourceNotFound(err) {
 			return fmt.Errorf("deleting contact point %q (%s): %w", point.Name, point.UID, err)
-		}
-	}
-	for _, existing := range teams {
-		if *existing.Name != slug {
-			continue
-		}
-		if existing.ID == nil {
-			return fmt.Errorf("team %s has no ID", slug)
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		_, err := r.teams.DeleteTeamByID(strconv.FormatInt(*existing.ID, 10))
-		if err != nil && !grafanaResourceNotFound(err) {
-			return fmt.Errorf("deleting Grafana team %s: %w", slug, err)
 		}
 	}
 	return nil
