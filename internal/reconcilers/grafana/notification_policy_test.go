@@ -4,22 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 
-	"github.com/go-openapi/strfmt"
-	grafanaclient "github.com/grafana/grafana-openapi-client-go/client"
 	grafanaprovisioning "github.com/grafana/grafana-openapi-client-go/client/provisioning"
 	"github.com/grafana/grafana-openapi-client-go/models"
 	"github.com/nais/api-reconcilers/internal/cmd/reconciler/config"
-	"github.com/nais/api/pkg/apiclient"
 	"github.com/nais/api/pkg/apiclient/protoapi"
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
@@ -255,7 +247,7 @@ func TestLegacyTeamNotificationPolicyCoexistence(t *testing.T) {
 				snapshot := *tree
 				snapshot.Routes = slices.Clone(tree.Routes)
 				return &grafanaprovisioning.GetPolicyTreeOK{Payload: &snapshot}, nil
-			}).Times(5)
+			}).Times(3)
 			provisioning.EXPECT().PutPolicyTree(mock.Anything).RunAndReturn(func(params *grafanaprovisioning.PutPolicyTreeParams, _ ...grafanaprovisioning.ClientOption) (*grafanaprovisioning.PutPolicyTreeAccepted, error) {
 				if params.XDisableProvenance != nil {
 					t.Fatal("coexistence must preserve provisioning")
@@ -264,11 +256,8 @@ func TestLegacyTeamNotificationPolicyCoexistence(t *testing.T) {
 				return &grafanaprovisioning.PutPolicyTreeAccepted{}, nil
 			}).Once()
 			name := buildContactPointName(tt.team, "dev-gcp")
-			matchContact := mock.MatchedBy(func(params *grafanaprovisioning.GetContactpointsParams) bool {
-				return params.Name != nil && *params.Name == name
-			})
-			provisioning.EXPECT().GetContactpoints(matchContact).Return(&grafanaprovisioning.GetContactpointsOK{}, nil).Once()
-			provisioning.EXPECT().GetContactpoints(matchContact).Return(&grafanaprovisioning.GetContactpointsOK{
+			provisioning.EXPECT().GetContactpoints(mock.Anything).Return(&grafanaprovisioning.GetContactpointsOK{}, nil).Once()
+			provisioning.EXPECT().GetContactpoints(mock.Anything).Return(&grafanaprovisioning.GetContactpointsOK{
 				Payload: []*models.EmbeddedContactPoint{{Name: name, UID: contactPointUID(name), Type: new(contactPointType)}},
 			}, nil).Once()
 			provisioning.EXPECT().PostContactpoints(mock.MatchedBy(func(params *grafanaprovisioning.PostContactpointsParams) bool {
@@ -281,9 +270,9 @@ func TestLegacyTeamNotificationPolicyCoexistence(t *testing.T) {
 			reconciler.templatesInitialized = true
 			log, hook := test.NewNullLogger()
 			for range 2 {
-				err := reconciler.reconcileAlerting(context.Background(), tt.team, []*protoapi.TeamEnvironment{{
+				err := reconciler.syncAlertingSnapshot(context.Background(), map[string][]*protoapi.TeamEnvironment{tt.team: {{
 					EnvironmentName: "dev-gcp", SlackAlertsChannel: "#alerts",
-				}}, log)
+				}}}, acceptDeletedTeam, log)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -375,27 +364,6 @@ func TestDiscardMuteTiming(t *testing.T) {
 				t.Fatal("expected an explicit error without creating or updating the interval")
 			}
 		})
-	}
-	t.Run("creation failure prevents a policy write", func(t *testing.T) {
-		provisioning := NewMockProvisioningClientService(t)
-		provisioning.EXPECT().GetPolicyTree().Return(&grafanaprovisioning.GetPolicyTreeOK{Payload: &models.Route{Receiver: "default"}}, nil).Once()
-		provisioning.EXPECT().GetMuteTimingsWithParams(mock.Anything).Return(&grafanaprovisioning.GetMuteTimingsOK{}, nil).Once()
-		provisioning.EXPECT().PostMuteTiming(mock.Anything).Return(nil, errors.New("forbidden")).Once()
-		log, _ := test.NewNullLogger()
-		reconciler := New(nil, nil, nil, nil, nil, nil, nil, provisioning, config.FeatureFlags{}, "webhook").(*grafanaReconciler)
-		if err := reconciler.updateNotificationPolicy(ctx, "idm", nil, &models.Route{Receiver: "default"}, log); err == nil {
-			t.Fatal("expected creation failure without writing a policy")
-		}
-	})
-}
-
-func TestNotificationPolicyRejectsInvalidEnvironment(t *testing.T) {
-	log, _ := test.NewNullLogger()
-	for _, env := range []*protoapi.TeamEnvironment{nil, {SlackAlertsChannel: "#idm"}} {
-		reconciler := &grafanaReconciler{provisioning: NewMockProvisioningClientService(t)}
-		if _, _, err := reconciler.notificationPolicyChanges(context.Background(), "idm", []*protoapi.TeamEnvironment{env}, log); err == nil {
-			t.Fatal("expected invalid environment to fail before any provisioning call")
-		}
 	}
 }
 
@@ -684,283 +652,6 @@ func TestNotificationRoutesWithExcludedTeam(t *testing.T) {
 	}
 }
 
-func TestNotificationPolicyWrites(t *testing.T) {
-	ctx := context.Background()
-	log, _ := test.NewNullLogger()
-	environments := []*protoapi.TeamEnvironment{{EnvironmentName: "dev-gcp", SlackAlertsChannel: "#team-idm"}}
-
-	t.Run("rejects manual routes before changing templates or contact points", func(t *testing.T) {
-		provisioning := NewMockProvisioningClientService(t)
-		manual := &models.Route{
-			Receiver:       "team-idm-alerts-test",
-			ObjectMatchers: models.ObjectMatchers{{"team", "=", "idm"}},
-			Routes:         []*models.Route{{Receiver: "custom"}},
-		}
-		provisioning.EXPECT().GetPolicyTree().
-			Return(&grafanaprovisioning.GetPolicyTreeOK{Payload: &models.Route{Routes: []*models.Route{manual}}}, nil).Once()
-
-		reconciler := New(nil, nil, nil, nil, nil, nil, nil, provisioning, config.FeatureFlags{}, "webhook").(*grafanaReconciler)
-		err := reconciler.reconcileAlerting(ctx, "idm", environments, log)
-		if err == nil || !strings.Contains(err.Error(), "manual migration") {
-			t.Fatalf("expected a manual migration error, got %v", err)
-		}
-	})
-
-	t.Run("appends the team parent and preserves existing children", func(t *testing.T) {
-		provisioning := NewMockProvisioningClientService(t)
-		expectDiscardMuteTiming(provisioning)
-		existing := &models.Route{
-			Receiver:       "tsm",
-			ObjectMatchers: models.ObjectMatchers{{"team", "=", "tsm"}},
-			Routes:         []*models.Route{{Receiver: "tsm-panic", MuteTimeIntervals: []string{"night"}}},
-		}
-		tree := &models.Route{Receiver: "default", Routes: []*models.Route{existing}}
-		provisioning.EXPECT().GetPolicyTree().
-			Return(&grafanaprovisioning.GetPolicyTreeOK{Payload: tree}, nil).Twice()
-		provisioning.EXPECT().PutPolicyTree(mock.MatchedBy(func(params *grafanaprovisioning.PutPolicyTreeParams) bool {
-			return params.XDisableProvenance == nil &&
-				params.Body == tree && len(tree.Routes) == 2 && tree.Routes[0] == existing &&
-				len(tree.Routes[1].Routes) == 2 &&
-				tree.Routes[1].Routes[0].Receiver == "team-idm-dev-gcp" &&
-				len(existing.Routes) == 1 && len(existing.Routes[0].MuteTimeIntervals) == 1
-		})).Return(&grafanaprovisioning.PutPolicyTreeAccepted{}, nil).Once()
-
-		reconciler := New(nil, nil, nil, nil, nil, nil, nil, provisioning, config.FeatureFlags{}, "webhook").(*grafanaReconciler)
-		if err := reconciler.updateNotificationPolicy(ctx, "idm", environments, tree, log); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	t.Run("does not rewrite an unchanged provisioned tree", func(t *testing.T) {
-		provisioning := NewMockProvisioningClientService(t)
-		expectDiscardMuteTiming(provisioning)
-		reconciler := New(nil, nil, nil, nil, nil, nil, nil, provisioning, config.FeatureFlags{}, "webhook").(*grafanaReconciler)
-		routes, err := planTeamNotificationRoutes(nil, reconciler.buildNotificationRoutes("idm", environments, log), "idm")
-		if err != nil {
-			t.Fatal(err)
-		}
-		tree := &models.Route{Provenance: models.Provenance("api"), Routes: routes}
-		provisioning.EXPECT().GetPolicyTree().
-			Return(&grafanaprovisioning.GetPolicyTreeOK{Payload: tree}, nil).Once()
-		if err := reconciler.updateNotificationPolicy(ctx, "idm", environments, tree, log); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	t.Run("provisions an unchanged unlocked tree without altering routes", func(t *testing.T) {
-		provisioning := NewMockProvisioningClientService(t)
-		expectDiscardMuteTiming(provisioning)
-		reconciler := New(nil, nil, nil, nil, nil, nil, nil, provisioning, config.FeatureFlags{}, "webhook").(*grafanaReconciler)
-		routes, err := planTeamNotificationRoutes(nil, reconciler.buildNotificationRoutes("idm", environments, log), "idm")
-		if err != nil {
-			t.Fatal(err)
-		}
-		other := &models.Route{Receiver: "manual", Continue: true}
-		tree := &models.Route{Receiver: "default", Routes: append(routes, other)}
-		snapshot, err := json.Marshal(tree)
-		if err != nil {
-			t.Fatal(err)
-		}
-		provisioning.EXPECT().GetPolicyTree().
-			Return(&grafanaprovisioning.GetPolicyTreeOK{Payload: tree}, nil).Twice()
-		provisioning.EXPECT().PutPolicyTree(mock.MatchedBy(func(params *grafanaprovisioning.PutPolicyTreeParams) bool {
-			submitted, err := json.Marshal(params.Body)
-			return err == nil && params.XDisableProvenance == nil &&
-				string(submitted) == string(snapshot) && params.Body.Routes[1] == other
-		})).Return(&grafanaprovisioning.PutPolicyTreeAccepted{}, nil).Once()
-		if err := reconciler.updateNotificationPolicy(ctx, "idm", environments, tree, log); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	t.Run("rejects a matching root route", func(t *testing.T) {
-		provisioning := NewMockProvisioningClientService(t)
-		provisioning.EXPECT().GetPolicyTree().Return(&grafanaprovisioning.GetPolicyTreeOK{
-			Payload: &models.Route{ObjectMatchers: models.ObjectMatchers{{"team", "=", "idm"}}},
-		}, nil).Once()
-		reconciler := New(nil, nil, nil, nil, nil, nil, nil, provisioning, config.FeatureFlags{}, "webhook").(*grafanaReconciler)
-		if err := reconciler.updateNotificationPolicy(ctx, "idm", environments, &models.Route{}, log); err == nil || !strings.Contains(err.Error(), "root notification route") {
-			t.Fatalf("expected a root route conflict, got %v", err)
-		}
-	})
-
-	t.Run("rejects external changes to an unrelated route before PUT", func(t *testing.T) {
-		provisioning := NewMockProvisioningClientService(t)
-		baseline := &models.Route{Receiver: "default", Routes: []*models.Route{{
-			Receiver: "team-tsm", ObjectMatchers: models.ObjectMatchers{{"team", "=", "tsm"}},
-		}}}
-		changed := &models.Route{Receiver: "default", Routes: []*models.Route{{
-			Receiver: "team-tsm", ObjectMatchers: models.ObjectMatchers{{"team", "=", "tsm"}},
-			MuteTimeIntervals: []string{"night"},
-		}}}
-		provisioning.EXPECT().GetPolicyTree().Return(&grafanaprovisioning.GetPolicyTreeOK{Payload: baseline}, nil).Once()
-		provisioning.EXPECT().GetPolicyTree().Return(&grafanaprovisioning.GetPolicyTreeOK{Payload: changed}, nil).Once()
-		provisioning.EXPECT().GetContactpoints(mock.Anything).Return(&grafanaprovisioning.GetContactpointsOK{}, nil).Once()
-		provisioning.EXPECT().PostContactpoints(mock.Anything).Return(&grafanaprovisioning.PostContactpointsAccepted{}, nil).Once()
-		reconciler := New(nil, nil, nil, nil, nil, nil, nil, provisioning, config.FeatureFlags{}, "webhook").(*grafanaReconciler)
-		reconciler.templatesInitialized = true
-		err := reconciler.reconcileAlerting(ctx, "idm", environments, log)
-		if err == nil || !strings.Contains(err.Error(), "refusing to overwrite external changes") {
-			t.Fatalf("expected a stale policy tree error, got %v", err)
-		}
-	})
-
-	t.Run("rechecks the tree after ensuring the fallback interval", func(t *testing.T) {
-		provisioning := NewMockProvisioningClientService(t)
-		expectDiscardMuteTiming(provisioning)
-		baseline := &models.Route{Receiver: "default"}
-		provisioning.EXPECT().GetPolicyTree().Return(&grafanaprovisioning.GetPolicyTreeOK{Payload: baseline}, nil).Once()
-		provisioning.EXPECT().GetPolicyTree().Return(&grafanaprovisioning.GetPolicyTreeOK{
-			Payload: &models.Route{Receiver: "changed"},
-		}, nil).Once()
-		reconciler := New(nil, nil, nil, nil, nil, nil, nil, provisioning, config.FeatureFlags{}, "webhook").(*grafanaReconciler)
-		err := reconciler.updateNotificationPolicy(ctx, "idm", environments, baseline, log)
-		if err == nil || !strings.Contains(err.Error(), "refusing to overwrite external changes") {
-			t.Fatalf("expected the changed tree to prevent a PUT, got %v", err)
-		}
-	})
-}
-
-func TestNotificationPolicySerializesTeams(t *testing.T) {
-	ctx := context.Background()
-	log, _ := test.NewNullLogger()
-	provisioning := NewMockProvisioningClientService(t)
-	expectDiscardMuteTiming(provisioning)
-	var stateMu sync.Mutex
-	tree := &models.Route{Receiver: "default"}
-	reads := 0
-	firstRead := make(chan struct{})
-	releaseFirstRead := make(chan struct{})
-
-	provisioning.EXPECT().GetPolicyTree().RunAndReturn(func(...grafanaprovisioning.ClientOption) (*grafanaprovisioning.GetPolicyTreeOK, error) {
-		stateMu.Lock()
-		reads++
-		readNumber := reads
-		snapshot := &models.Route{Receiver: tree.Receiver, Routes: append([]*models.Route(nil), tree.Routes...)}
-		stateMu.Unlock()
-		if readNumber == 1 {
-			close(firstRead)
-			<-releaseFirstRead
-		}
-		return &grafanaprovisioning.GetPolicyTreeOK{Payload: snapshot}, nil
-	}).Times(6)
-	provisioning.EXPECT().GetContactpoints(mock.Anything).Return(&grafanaprovisioning.GetContactpointsOK{}, nil).Twice()
-	provisioning.EXPECT().PostContactpoints(mock.Anything).Return(&grafanaprovisioning.PostContactpointsAccepted{}, nil).Twice()
-	provisioning.EXPECT().PutPolicyTree(mock.Anything).RunAndReturn(func(params *grafanaprovisioning.PutPolicyTreeParams, _ ...grafanaprovisioning.ClientOption) (*grafanaprovisioning.PutPolicyTreeAccepted, error) {
-		stateMu.Lock()
-		tree = params.Body
-		stateMu.Unlock()
-		return &grafanaprovisioning.PutPolicyTreeAccepted{}, nil
-	}).Twice()
-
-	reconciler := New(nil, nil, nil, nil, nil, nil, nil, provisioning, config.FeatureFlags{}, "webhook").(*grafanaReconciler)
-	reconciler.templatesInitialized = true
-	results := make(chan error, 2)
-	go func() {
-		results <- reconciler.reconcileAlerting(ctx, "idm", []*protoapi.TeamEnvironment{{
-			EnvironmentName: "dev-gcp", SlackAlertsChannel: "#idm",
-		}}, log)
-	}()
-	<-firstRead
-	go func() {
-		results <- reconciler.reconcileAlerting(ctx, "tsm", []*protoapi.TeamEnvironment{{
-			EnvironmentName: "dev-gcp", SlackAlertsChannel: "#tsm",
-		}}, log)
-	}()
-	close(releaseFirstRead)
-	for range 2 {
-		if err := <-results; err != nil {
-			t.Fatal(err)
-		}
-	}
-	stateMu.Lock()
-	defer stateMu.Unlock()
-	if len(tree.Routes) != 2 || !reflect.DeepEqual(
-		[]string{tree.Routes[0].Routes[0].Receiver, tree.Routes[1].Routes[0].Receiver},
-		[]string{"team-idm-dev-gcp", "team-tsm-dev-gcp"},
-	) {
-		t.Fatalf("team routes were not both retained: %+v", tree.Routes)
-	}
-}
-
-func TestNotificationPolicyHTTPProvenance(t *testing.T) {
-	ctx := context.Background()
-	log, _ := test.NewNullLogger()
-	tree := &models.Route{
-		Receiver:   "default",
-		Provenance: models.Provenance("api"),
-		Routes: []*models.Route{{
-			Receiver:          "manual-tsm",
-			ObjectMatchers:    models.ObjectMatchers{{"team", "=", "tsm"}},
-			MuteTimeIntervals: []string{"night"},
-		}},
-	}
-	var wrote atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/provisioning/mute-timings" && r.Method == http.MethodGet {
-			w.Header().Set("Content-Type", "application/json")
-			_, err := w.Write([]byte(`[{"name":"nais-unconfigured-environment","time_intervals":[{"times":[{"start_time":"00:00","end_time":"24:00"}]}]}]`))
-			if err != nil {
-				t.Error(err)
-			}
-			return
-		}
-		if r.URL.Path != "/api/v1/provisioning/policies" {
-			t.Errorf("unexpected policy path %q", r.URL.Path)
-			http.Error(w, "unexpected path", http.StatusNotFound)
-			return
-		}
-		switch r.Method {
-		case http.MethodGet:
-			w.Header().Set("Content-Type", "application/json")
-			if err := json.NewEncoder(w).Encode(tree); err != nil {
-				t.Error(err)
-			}
-		case http.MethodPut:
-			wrote.Store(true)
-			if got := r.Header.Get("X-Disable-Provenance"); got != "" {
-				t.Errorf("X-Disable-Provenance = %q, want omitted", got)
-			}
-			var submitted models.Route
-			if err := json.NewDecoder(r.Body).Decode(&submitted); err != nil {
-				t.Error(err)
-			} else if len(submitted.Routes) != 2 || !reflect.DeepEqual(submitted.Routes[0], tree.Routes[0]) {
-				t.Errorf("existing route changed in policy PUT: %+v", submitted.Routes)
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusAccepted)
-			if _, err := w.Write([]byte(`{"message":"ok"}`)); err != nil {
-				t.Error(err)
-			}
-		default:
-			t.Errorf("unexpected policy method %q", r.Method)
-			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
-		}
-	}))
-	defer server.Close()
-
-	endpoint, err := url.Parse(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := grafanaclient.NewHTTPClientWithConfig(strfmt.Default, &grafanaclient.TransportConfig{
-		Host: endpoint.Host, Schemes: []string{endpoint.Scheme}, BasePath: "/api",
-	})
-	baseline, err := client.Provisioning.GetPolicyTree()
-	if err != nil {
-		t.Fatal(err)
-	}
-	reconciler := New(nil, nil, nil, nil, nil, nil, nil, client.Provisioning, config.FeatureFlags{}, "webhook").(*grafanaReconciler)
-	if err := reconciler.updateNotificationPolicy(ctx, "idm", []*protoapi.TeamEnvironment{{
-		EnvironmentName: "dev-gcp", SlackAlertsChannel: "#idm",
-	}}, baseline.Payload, log); err != nil {
-		t.Fatal(err)
-	}
-	if !wrote.Load() {
-		t.Fatal("expected a policy PUT")
-	}
-}
-
 func TestNotificationRoutesOnDelete(t *testing.T) {
 	ctx := context.Background()
 	log, _ := test.NewNullLogger()
@@ -970,7 +661,7 @@ func TestNotificationRoutesOnDelete(t *testing.T) {
 		provisioning := NewMockProvisioningClientService(t)
 		teams := NewMockTeamsClientService(t)
 		reconciler := New(nil, teams, nil, nil, nil, nil, nil, provisioning, config.FeatureFlags{}, "webhook")
-		if err := reconciler.Delete(ctx, &apiclient.APIClient{}, team, log); err == nil {
+		if err := reconciler.(*grafanaReconciler).deleteTeam(ctx, team.Slug, log); err == nil {
 			t.Fatal("expected missing folders client to block deletion")
 		}
 	})

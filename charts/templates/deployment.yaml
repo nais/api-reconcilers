@@ -6,6 +6,8 @@ metadata:
     {{- include "api-reconcilers.labels" . | nindent 4 }}
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "api-reconcilers.selectorLabels" . | nindent 6 }}
@@ -109,10 +111,6 @@ spec:
             {{- if .Values.featureFlags.enableGrafanaAlerts }}
             - name: FEATURE_ENABLE_GRAFANA_ALERTS
               value: {{ .Values.featureFlags.enableGrafanaAlerts | quote }}
-            {{- end }}
-            {{- if .Values.featureFlags.grafanaAlertPilotTeams }}
-            - name: FEATURE_GRAFANA_ALERT_PILOT_TEAMS
-              value: {{ .Values.featureFlags.grafanaAlertPilotTeams | join "," | quote }}
             {{- end }}
           ports:
             - name: http

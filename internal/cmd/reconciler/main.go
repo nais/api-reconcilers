@@ -210,6 +210,11 @@ func run(ctx context.Context, cfg *config.Config, log logrus.FieldLogger) error 
 	}
 	log.WithField("duration", time.Since(start).String()).Debug("Registered reconcilers with API")
 
+	wg.Go(func() error {
+		grafanaReconciler.RunAlerting(ctx, client, log.WithField("reconciler", "grafana-alerting"))
+		return nil
+	})
+
 	for i := range 10 {
 		wg.Go(func() error {
 			defer log.Debugf("Done running reconciler %v", i)

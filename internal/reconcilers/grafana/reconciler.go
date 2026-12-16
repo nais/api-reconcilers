@@ -6,12 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
-	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	grafanaaccesscontrol "github.com/grafana/grafana-openapi-client-go/client/access_control"
 	grafanaadminusers "github.com/grafana/grafana-openapi-client-go/client/admin_users"
@@ -27,7 +25,6 @@ import (
 	"github.com/nais/api/pkg/apiclient/protoapi"
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/exp/maps"
 )
@@ -110,7 +107,9 @@ type grafanaReconciler struct {
 	provisioning      ProvisioningClientService
 	flags             config.FeatureFlags
 	slackWebhookURL   string
-	alertingMu        sync.Mutex
+	alertingDirty     chan struct{}
+	alertingDeletes   chan alertingDelete
+	appliedWebhooks   map[string][sha256.Size]byte
 
 	// Template management - ensures templates are created only once
 	templatesInitialized bool
@@ -121,6 +120,11 @@ type grafanaReconciler struct {
 	metricPolicyTreeSize          metric.Int64Gauge
 	metricPolicyTreeUpdates       metric.Int64Counter
 	metricPolicyTreeUpdatesFailed metric.Int64Counter
+}
+
+type Reconciler interface {
+	reconcilers.Reconciler
+	RunAlerting(context.Context, *apiclient.APIClient, logrus.FieldLogger)
 }
 
 func New(
@@ -134,7 +138,7 @@ func New(
 	provisioning ProvisioningClientService,
 	flags config.FeatureFlags,
 	slackWebhookURL string,
-) reconcilers.Reconciler {
+) Reconciler {
 	meter := otel.Meter("grafana-reconciler")
 
 	contactPointsCreated, _ := meter.Int64Counter("grafana_contact_points_created_total",
@@ -163,6 +167,8 @@ func New(
 		provisioning:      provisioning,
 		flags:             flags,
 		slackWebhookURL:   slackWebhookURL,
+		alertingDirty:     make(chan struct{}, 1),
+		alertingDeletes:   make(chan alertingDelete),
 
 		metricContactPointsCreated:    contactPointsCreated,
 		metricContactPointsFailed:     contactPointsFailed,
@@ -680,26 +686,20 @@ func (r *grafanaReconciler) setServiceAccountMembers(ctx context.Context, teamID
 }
 
 func (r *grafanaReconciler) Reconcile(ctx context.Context, client *apiclient.APIClient, naisTeam *protoapi.Team, log logrus.FieldLogger) error {
-	environments, err := r.getTeamEnvironments(ctx, client, naisTeam.Slug)
-	if err != nil {
-		return fmt.Errorf("fetching team environments: %w", err)
-	}
+	r.markAlertingDirty()
 
 	teamID, err := r.getOrCreateTeam(ctx, naisTeam.Slug)
 	if err != nil {
 		return fmt.Errorf("getting or creating team: %w", err)
 	}
 
-	inPilot := naisTeam.Slug != "" && (slices.Contains(r.flags.GrafanaAlertPilotTeams, "*") || slices.Contains(r.flags.GrafanaAlertPilotTeams, naisTeam.Slug))
-	if inPilot {
-		folderUID, err := r.getOrCreateFolder(ctx, naisTeam.Slug)
-		if err != nil {
-			return fmt.Errorf("getting or creating folder: %w", err)
-		}
+	folderUID, err := r.getOrCreateFolder(ctx, naisTeam.Slug)
+	if err != nil {
+		return fmt.Errorf("getting or creating folder: %w", err)
+	}
 
-		if err := r.setFolderTeamPermissions(ctx, folderUID, teamID); err != nil {
-			return fmt.Errorf("setting folder team permissions: %w", err)
-		}
+	if err := r.setFolderTeamPermissions(ctx, folderUID, teamID); err != nil {
+		return fmt.Errorf("setting folder team permissions: %w", err)
 	}
 
 	members, err := r.getTeamMembers(ctx, client, naisTeam.Slug)
@@ -728,12 +728,6 @@ func (r *grafanaReconciler) Reconcile(ctx context.Context, client *apiclient.API
 
 	if err := r.setServiceAccountMembers(ctx, teamID, serviceAccountID); err != nil {
 		return fmt.Errorf("setting service account members: %w", err)
-	}
-
-	if r.flags.EnableGrafanaAlerts && inPilot {
-		if err := r.reconcileAlerting(ctx, naisTeam.Slug, environments, log); err != nil {
-			return fmt.Errorf("reconciling alerting: %w", err)
-		}
 	}
 
 	return nil
@@ -826,228 +820,6 @@ func existingContactPointUID(points []*models.EmbeddedContactPoint, name, desire
 		return "", fmt.Errorf("contact point %q with UID %q is not a Slack integration", name, existing.UID)
 	}
 	return existing.UID, nil
-}
-
-func (r *grafanaReconciler) reconcileAlerting(ctx context.Context, teamSlug string, environments []*protoapi.TeamEnvironment, log logrus.FieldLogger) error {
-	r.alertingMu.Lock()
-	defer r.alertingMu.Unlock()
-
-	baseline, _, err := r.notificationPolicyChanges(ctx, teamSlug, environments, log)
-	if err != nil {
-		return fmt.Errorf("checking notification policy routes: %w", err)
-	}
-	for i, route := range baseline.Routes {
-		matches, err := routeMatchesTeam(route, teamSlug)
-		if err != nil {
-			return fmt.Errorf("checking legacy notification policy routes: %w", err)
-		}
-		if matches && legacyTeamNotificationRoute(route, teamSlug) {
-			log.WithFields(logrus.Fields{
-				"team":         teamSlug,
-				"receiver":     route.Receiver,
-				"policy_index": i,
-				"continue":     route.Continue,
-			}).Warn("Legacy Grafana notification policy retained; remove it after verifying the new team routes. Earlier policies with continue=false may block the new routes; continue=true may cause duplicate notifications")
-		}
-	}
-
-	// Create notification templates first (only once, they're shared across all teams)
-	if err := r.createNotificationTemplates(ctx); err != nil {
-		return fmt.Errorf("creating notification templates: %w", err)
-	}
-
-	for _, env := range environments {
-		if env.SlackAlertsChannel == "" {
-			continue
-		}
-
-		contactPointName := buildContactPointName(teamSlug, env.EnvironmentName)
-		if err := r.createOrUpdateContactPoint(ctx, contactPointName, env.SlackAlertsChannel, log); err != nil {
-			return fmt.Errorf("creating contact point for %s-%s: %w", teamSlug, env.EnvironmentName, err)
-		}
-	}
-
-	// Update notification routing policy to direct alerts to the correct contact points
-	if err := r.updateNotificationPolicy(ctx, teamSlug, environments, baseline, log); err != nil {
-		return fmt.Errorf("updating notification policy: %w", err)
-	}
-
-	return nil
-}
-
-func (r *grafanaReconciler) createOrUpdateContactPoint(ctx context.Context, name, slackChannel string, log logrus.FieldLogger) error {
-	cpType := contactPointType
-
-	contactPoint := &models.EmbeddedContactPoint{
-		UID:      contactPointUID(name),
-		Name:     name,
-		Type:     &cpType,
-		Settings: r.buildSlackContactPointSettings(slackChannel),
-	}
-
-	// Try to get existing contact point first
-	getParams := &grafanaprovisioning.GetContactpointsParams{
-		Name: &name,
-	}
-	getParams.SetContext(ctx)
-
-	log.Debugf("Checking if contact point exists: %s", name)
-	resp, err := r.provisioning.GetContactpoints(getParams)
-
-	var operationErr error
-	if err != nil {
-		operationErr = fmt.Errorf("getting contact point %s: %w", name, err)
-	} else if resp == nil {
-		operationErr = fmt.Errorf("getting contact point %s: empty response", name)
-	} else if len(resp.Payload) == 0 {
-		// Contact point doesn't exist, create it
-		log.Debugf("Contact point %s does not exist, creating with POST", name)
-		createParams := &grafanaprovisioning.PostContactpointsParams{
-			Body: contactPoint,
-		}
-		createParams.SetContext(ctx)
-
-		_, operationErr = r.provisioning.PostContactpoints(createParams)
-		if operationErr != nil {
-			log.Debugf("POST contact point %s failed: %v", name, operationErr)
-		} else {
-			log.Debugf("POST contact point %s succeeded", name)
-		}
-	} else {
-		uid, err := existingContactPointUID(resp.Payload, name, contactPoint.UID)
-		if err != nil {
-			operationErr = err
-		} else {
-			contactPoint.UID = uid
-			log.Debugf("Contact point %s exists (UID %s), updating with PUT", name, uid)
-			updateParams := &grafanaprovisioning.PutContactpointParams{
-				UID:  uid,
-				Body: contactPoint,
-			}
-			updateParams.SetContext(ctx)
-
-			_, operationErr = r.provisioning.PutContactpoint(updateParams)
-			if operationErr != nil {
-				log.Debugf("PUT contact point %s failed: %v", name, operationErr)
-			} else {
-				log.Debugf("PUT contact point %s succeeded", name)
-			}
-		}
-	}
-
-	// Record metrics
-	if operationErr != nil {
-		r.metricContactPointsFailed.Add(ctx, 1, metric.WithAttributes(
-			attribute.String("contact_point_name", name),
-			attribute.String("slack_channel", slackChannel),
-		))
-	} else {
-		r.metricContactPointsCreated.Add(ctx, 1, metric.WithAttributes(
-			attribute.String("contact_point_name", name),
-			attribute.String("slack_channel", slackChannel),
-		))
-	}
-
-	return operationErr
-}
-
-func (r *grafanaReconciler) updateNotificationPolicy(ctx context.Context, teamSlug string, environments []*protoapi.TeamEnvironment, baseline *models.Route, log logrus.FieldLogger) error {
-	policyTree, newRoutes, err := r.notificationPolicyChanges(ctx, teamSlug, environments, log)
-	if err != nil {
-		return err
-	}
-	if !reflect.DeepEqual(policyTree, baseline) {
-		return fmt.Errorf("notification policy tree changed since preflight for team %s; refusing to overwrite external changes", teamSlug)
-	}
-	if err := r.ensureDiscardMuteTiming(ctx); err != nil {
-		return err
-	}
-	if len(newRoutes) == 0 && policyTree.Provenance != "" {
-		return nil
-	}
-	latest, err := r.provisioning.GetPolicyTree()
-	if err != nil {
-		return fmt.Errorf("rechecking policy tree after ensuring discard mute timing: %w", err)
-	}
-	if latest == nil || latest.Payload == nil {
-		return fmt.Errorf("rechecking policy tree after ensuring discard mute timing: empty response")
-	}
-	if !reflect.DeepEqual(latest.Payload, baseline) {
-		return fmt.Errorf("notification policy tree changed while ensuring discard mute timing for team %s; refusing to overwrite external changes", teamSlug)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	if len(newRoutes) != 0 {
-		policyTree.Routes = newRoutes
-	}
-
-	r.metricPolicyTreeSize.Record(ctx, int64(len(policyTree.Routes)), metric.WithAttributes(
-		attribute.String("operation", "write"),
-		attribute.String("team", teamSlug),
-	))
-
-	params := &grafanaprovisioning.PutPolicyTreeParams{
-		Body: policyTree,
-	}
-	params.SetContext(ctx)
-
-	_, err = r.provisioning.PutPolicyTree(params)
-	if err != nil {
-		r.metricPolicyTreeUpdatesFailed.Add(ctx, 1, metric.WithAttributes(
-			attribute.String("team", teamSlug),
-		))
-		return fmt.Errorf("updating policy tree: %w", err)
-	}
-	r.metricPolicyTreeUpdates.Add(ctx, 1, metric.WithAttributes(
-		attribute.String("team", teamSlug),
-	))
-
-	return nil
-}
-
-func (r *grafanaReconciler) notificationPolicyChanges(ctx context.Context, teamSlug string, environments []*protoapi.TeamEnvironment, log logrus.FieldLogger) (*models.Route, []*models.Route, error) {
-	if teamSlug == "" {
-		return nil, nil, fmt.Errorf("cannot reconcile notification policies without a team slug")
-	}
-	for _, env := range environments {
-		if env == nil || (env.SlackAlertsChannel != "" && env.EnvironmentName == "") {
-			return nil, nil, fmt.Errorf("team %s has an invalid alerting environment", teamSlug)
-		}
-	}
-	resp, err := r.provisioning.GetPolicyTree()
-	if err != nil {
-		return nil, nil, fmt.Errorf("getting policy tree: %w", err)
-	}
-	if resp == nil || resp.Payload == nil {
-		return nil, nil, fmt.Errorf("getting policy tree: empty response")
-	}
-
-	policyTree := resp.Payload
-	matches, err := routeMatchesTeam(policyTree, teamSlug)
-	if err != nil {
-		return nil, nil, err
-	}
-	if matches {
-		return nil, nil, fmt.Errorf("root notification route for team %s requires manual migration", teamSlug)
-	}
-	r.metricPolicyTreeSize.Record(ctx, int64(len(policyTree.Routes)), metric.WithAttributes(
-		attribute.String("operation", "read"),
-		attribute.String("team", teamSlug),
-	))
-
-	desired := r.buildNotificationRoutes(teamSlug, environments, log)
-	for _, route := range desired {
-		if policyTree.Receiver == route.Receiver {
-			return nil, nil, fmt.Errorf("contact point %q is already used by the root notification route", route.Receiver)
-		}
-	}
-	additions, err := planTeamNotificationRoutes(policyTree.Routes, desired, teamSlug)
-	if err != nil {
-		return nil, nil, err
-	}
-	return policyTree, additions, nil
 }
 
 func (r *grafanaReconciler) ensureDiscardMuteTiming(ctx context.Context) error {

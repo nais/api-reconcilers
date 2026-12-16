@@ -27,12 +27,6 @@ values:
     config:
       type: bool
 
-  featureFlags.grafanaAlertPilotTeams:
-    displayName: Grafana pilot teams
-    description: Team slugs whose folders are reconciled and whose alerting is provisioned when enabled; "*" selects all teams; empty means no teams
-    config:
-      type: string_array
-
   googleManagementProjectID:
     displayName: Google management project ID
     computed:
